@@ -755,7 +755,7 @@ class DebounceManager:
                     self._reset_record_after_gate(record, "assistant_busy")
                     return
 
-                if not record.leave_reply_trigger:
+                if not record.leave_reply_trigger and not record.must_reply:
                     rest_remaining = self._remaining_assistant_rest(record.chat_id)
                     if rest_remaining > 0:
                         self._log_gate_decision(
@@ -824,7 +824,7 @@ class DebounceManager:
                             record,
                             "process",
                             "mentioned",
-                            "energy_check=skip",
+                            "energy_check=skip rest=skip",
                         )
                     else:
                         self._log_gate_decision(

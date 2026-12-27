@@ -35,6 +35,7 @@ from ..core.fishing_direct_reply import FishingDirectReply
 from ..core.message_processor import MessageProcessor, ensure_tool_call_pairing
 from ..core.qq_face import qq_face_name
 from ..core.utils.content_utils import convert_content_to_string
+from ..core.utils.context_utils import resolve_chat_provider_sync
 from ..core.utils.image_inline import read_image_as_data_url
 from ..core.utils.reply_metadata import (
     build_quote_excerpt,
@@ -1893,7 +1894,7 @@ class FrontDesk:
         """
         try:
             if provider is None:
-                provider = self.astr_context.get_using_provider(chat_id)
+                provider = resolve_chat_provider_sync(self.astr_context, chat_id)
             if not provider:
                 logger.debug(
                     f"AngelHeart[{chat_id}]: 无法获取当前 provider，跳过图片过滤"
@@ -2428,7 +2429,7 @@ class FrontDesk:
         """判断主模型是否支持图片输入。"""
         try:
             if provider is None:
-                provider = self.astr_context.get_using_provider(chat_id)
+                provider = resolve_chat_provider_sync(self.astr_context, chat_id)
             if not provider:
                 return False
             provider_config = getattr(provider, "provider_config", {}) or {}
@@ -2548,7 +2549,7 @@ class FrontDesk:
     def _is_gemini_protocol(self, chat_id: str) -> bool:
         """当前会话主模型是否走 Gemini 原生协议（google-genai 适配器）。"""
         try:
-            provider = self.astr_context.get_using_provider(chat_id)
+            provider = resolve_chat_provider_sync(self.astr_context, chat_id)
         except Exception:
             return False
         if provider is None:
