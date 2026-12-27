@@ -1,17 +1,21 @@
+import asyncio
 import time
 import threading
 import sqlite3
 import aiohttp
 import io
+import ipaddress
 import base64
 import os
 import re
+import socket
 from PIL import Image
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from typing import Any, List, Dict, Optional, Tuple
+from urllib.parse import unquote, urljoin, urlparse, urlsplit
 from . import utils
 from .quote_target import is_quotable_message
+from .utils.context_utils import resolve_chat_provider_sync
 from .utils.message_utils import history_message_blocks, retain_complete_history_blocks
 from .utils.reply_metadata import (
     collect_reply_relations,
@@ -23,6 +27,130 @@ from .utils.reply_metadata import (
 from astrbot.api import logger
 from astrbot.api.provider import Provider
 from mcp.types import CallToolResult, ImageContent
+
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_IMAGE_REDIRECTS = 5
+_ALLOWED_IMG_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata.google.internal",
+        "metadata.goog",
+    }
+)
+_BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (".localhost", ".local", ".internal")
+_BLOCKED_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+# RFC 2544 space used by Clash/Mihomo fake-ip TUN DNS; allowed only for DNS results, never raw IP literals.
+_FAKE_IP_DNS_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_blocked_img_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_fake_ip_dns: bool = False,
+) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_blocked_img_ip(ip.ipv4_mapped, allow_fake_ip_dns=allow_fake_ip_dns)
+    if allow_fake_ip_dns and ip.version == 4 and ip in _FAKE_IP_DNS_NETWORK:
+        return False
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return True
+    return any(ip.version == net.version and ip in net for net in _BLOCKED_NETWORKS)
+
+
+def _try_parse_img_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+async def _validate_image_url(url: str, *, resolver: Any | None = None) -> str:
+    cleaned = (url or "").strip()
+    parts = urlsplit(cleaned)
+    scheme = (parts.scheme or "").lower()
+    if scheme not in _ALLOWED_IMG_SCHEMES:
+        raise ValueError(f"仅允许 http/https 协议，已拦截: {scheme or 'unknown'}://")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("禁止使用包含用户名或密码的图片 URL")
+    host = (parts.hostname or "").strip().lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    host = host.rstrip(".")
+    if not host:
+        raise ValueError("图片 URL 缺少有效主机名")
+    if host in _BLOCKED_HOSTNAMES or any(host.endswith(s) for s in _BLOCKED_HOST_SUFFIXES):
+        raise ValueError(f"已拦截受保护的本地/内网主机名: {host}")
+
+    literal_ip = _try_parse_img_ip(host)
+    if literal_ip is not None:
+        if _is_blocked_img_ip(literal_ip, allow_fake_ip_dns=False):
+            raise ValueError(f"已拦截内网/保留 IP 地址: {literal_ip}")
+        return cleaned
+
+    if resolver is not None:
+        resolved_raw = await resolver(host)
+        ips = [
+            item
+            if isinstance(item, (ipaddress.IPv4Address, ipaddress.IPv6Address))
+            else _try_parse_img_ip(str(item))
+            for item in resolved_raw
+        ]
+        ips = [ip for ip in ips if ip is not None]
+    else:
+        loop = asyncio.get_running_loop()
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
+            timeout=5.0,
+        )
+        ips = []
+        seen: set[str] = set()
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            raw_ip = sockaddr[0]
+            if isinstance(raw_ip, str) and "%" in raw_ip:
+                raw_ip = raw_ip.split("%", 1)[0]
+            if raw_ip in seen:
+                continue
+            seen.add(raw_ip)
+            parsed = _try_parse_img_ip(raw_ip)
+            if parsed is not None:
+                ips.append(parsed)
+
+    if not ips:
+        raise ValueError(f"域名未返回有效 IP: {host}")
+    for ip in ips:
+        if _is_blocked_img_ip(ip, allow_fake_ip_dns=True):
+            raise ValueError(f"域名 {host} 解析到受保护地址 {ip}")
+    return cleaned
 
 
 class ConversationLedger:
@@ -175,13 +303,42 @@ class ConversationLedger:
                 with open(path, "rb") as f:
                     return f.read()
 
-            if url.startswith("http"):
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(url, timeout=10) as resp:
-                        if resp.status == 200:
-                            return await resp.read()
-                        logger.warning(f"下载图片失败 status={resp.status}: {url}")
-                        return b""
+            if url.lower().startswith(("http://", "https://")):
+                current = await _validate_image_url(url)
+                timeout = aiohttp.ClientTimeout(total=10)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    for _ in range(_MAX_IMAGE_REDIRECTS + 1):
+                        await _validate_image_url(current)
+                        async with session.get(current, allow_redirects=False) as resp:
+                            if resp.status in _REDIRECT_STATUSES:
+                                loc = (resp.headers.get("Location") or "").strip()
+                                if not loc:
+                                    logger.warning(f"下载图片重定向缺少 Location: {current}")
+                                    return b""
+                                current = await _validate_image_url(urljoin(current, loc))
+                                continue
+                            if resp.status != 200:
+                                logger.warning(f"下载图片失败 status={resp.status}: {current}")
+                                return b""
+                            cl = (resp.headers.get("Content-Length") or "").strip()
+                            if cl.isdigit() and int(cl) > _MAX_IMAGE_BYTES:
+                                logger.warning(
+                                    f"远程图片过大 ({cl} bytes)，拒绝下载: {current}"
+                                )
+                                return b""
+                            buf = bytearray()
+                            async for chunk in resp.content.iter_chunked(65536):
+                                if len(buf) + len(chunk) > _MAX_IMAGE_BYTES:
+                                    logger.warning(
+                                        f"远程图片超过 {_MAX_IMAGE_BYTES} bytes 上限，中止下载: {current}"
+                                    )
+                                    return b""
+                                buf.extend(chunk)
+                            return bytes(buf)
+                    logger.warning(
+                        f"下载图片重定向次数超过上限 ({_MAX_IMAGE_REDIRECTS}): {url}"
+                    )
+                    return b""
 
             if url.startswith("data:image"):
                 try:
@@ -1155,7 +1312,7 @@ class ConversationLedger:
             if isinstance(selected_provider_id, str) and selected_provider_id:
                 provider = astr_context.get_provider_by_id(selected_provider_id)
             if not isinstance(provider, Provider):
-                provider = astr_context.get_using_provider(chat_id)
+                provider = resolve_chat_provider_sync(astr_context, chat_id)
         except Exception:
             return False
         if not provider:
@@ -1604,7 +1761,7 @@ class ConversationLedger:
             # 2. 检查当前使用的Provider是否支持图片
             if astr_context:
                 try:
-                    current_provider = astr_context.get_using_provider(chat_id)
+                    current_provider = resolve_chat_provider_sync(astr_context, chat_id)
                     if current_provider:
                         modalities = current_provider.provider_config.get(
                             "modalities", None
@@ -1725,7 +1882,7 @@ class ConversationLedger:
             return 0
 
         try:
-            provider = self.astr_context.get_using_provider(chat_id)
+            provider = resolve_chat_provider_sync(self.astr_context, chat_id)
             if not provider:
                 return 0
 

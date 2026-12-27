@@ -50,6 +50,8 @@ from .core.font_manager import ensure_fonts, shutdown_fonts
 # 在框架加载 schema 之前执行配置迁移
 run_migration()
 
+SILENT_NO_REPLY_MARKER = "[SILENT_NO_REPLY]"
+
 
 def _is_native_onebot_cron_wakeup(event: AstrMessageEvent) -> bool:
     """Recognize native cron events for the OneBot target mapping below."""
@@ -181,7 +183,24 @@ class AngelHeartPlugin(Star):
             return
 
         # 如果是需要处理的消息，则委托给前台缓存
-        await self.front_desk.handle_event(event)
+        try:
+            await self.front_desk.handle_event(event)
+        except asyncio.CancelledError:
+            chat_id = getattr(event, "unified_msg_origin", "")
+            logger.debug(
+                f"AngelHeart[{chat_id}]: smart_reply_handler 已取消，停止事件传播"
+            )
+            try:
+                event.stop_event()
+            except Exception:
+                pass
+            current = asyncio.current_task()
+            cancelling_fn = (
+                getattr(current, "cancelling", None) if current is not None else None
+            )
+            if callable(cancelling_fn) and cancelling_fn() > 0:
+                raise
+            return None
 
     def _is_cron_target_group_blocked(self, event: AstrMessageEvent) -> bool:
         """Use the target group when a native wakeup has no message group ID."""
@@ -608,10 +627,30 @@ class AngelHeartPlugin(Star):
                 )
                 return
 
-            logger.debug(f"AngelHeart[{chat_id}]: 开始清洗消息链中的Markdown格式...")
-
             # 从 event 对象中获取消息链
-            message_chain = event.get_result().chain
+            result = event.get_result()
+            if result is None:
+                return
+            message_chain = result.chain
+
+            # 0. 群聊静默标记拦截：在长图转换与 Markdown 清洗之前直接拦截
+            combined_text = "".join(
+                component.text
+                for component in message_chain
+                if isinstance(component, Plain) and component.text
+            )
+            if SILENT_NO_REPLY_MARKER in combined_text and (
+                combined_text.strip() == SILENT_NO_REPLY_MARKER
+                or combined_text.strip().startswith(SILENT_NO_REPLY_MARKER)
+            ):
+                result.chain.clear()
+                event.stop_event()
+                logger.info(
+                    f"AngelHeart[{chat_id}]: 命中静默标记 {SILENT_NO_REPLY_MARKER}，已静默拦截回复。"
+                )
+                return
+
+            logger.debug(f"AngelHeart[{chat_id}]: 开始清洗消息链中的Markdown格式...")
 
             # 1. 检测 AstrBot 错误信息，如果是错误信息则停止发送
             full_text_content = ""

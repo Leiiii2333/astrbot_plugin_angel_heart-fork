@@ -3,9 +3,11 @@ AngelHeart 插件 - 上下文处理相关工具函数
 """
 
 import copy
+import inspect
 import json
 import re
-from typing import List, Dict, TYPE_CHECKING, Union, Tuple
+from collections.abc import Mapping
+from typing import Any, List, Dict, TYPE_CHECKING, Union, Tuple
 
 if TYPE_CHECKING:
     from ..models.analysis_result import SecretaryDecision
@@ -355,3 +357,67 @@ def _strip_generic_image_placeholders(text: str) -> str:
     if not text:
         return ""
     return _GENERIC_IMAGE_PLACEHOLDER_RE.sub(" ", str(text)).strip()
+
+
+async def resolve_chat_provider_async(astr_context: Any, chat_id: str) -> Any:
+    """优先通过 v4.30+ get_current_chat_provider_id / get_using_provider_async 获取会话 Provider。"""
+    if not astr_context:
+        return None
+    get_pid = getattr(astr_context, "get_current_chat_provider_id", None)
+    get_by_id = getattr(astr_context, "get_provider_by_id", None)
+    if inspect.iscoroutinefunction(get_pid) and callable(get_by_id):
+        try:
+            provider_id = await get_pid(chat_id)
+            if isinstance(provider_id, str) and provider_id:
+                provider = get_by_id(provider_id)
+                if provider is not None:
+                    return provider
+        except Exception as exc:
+            logger.debug(f"AngelHeart[{chat_id}]: get_current_chat_provider_id 解析失败: {exc}")
+
+    get_using_async = getattr(astr_context, "get_using_provider_async", None)
+    if callable(get_using_async):
+        try:
+            result = get_using_async(chat_id)
+            if inspect.isawaitable(result):
+                provider = await result
+                if provider is not None:
+                    return provider
+        except Exception as exc:
+            logger.debug(f"AngelHeart[{chat_id}]: get_using_provider_async 解析失败: {exc}")
+
+    return resolve_chat_provider_sync(astr_context, chat_id)
+
+
+def resolve_chat_provider_sync(astr_context: Any, chat_id: str) -> Any:
+    """同步解析当前会话的聊天模型 Provider（仅走无弃用警告的配置查询，异步调用方请使用 resolve_chat_provider_async）。"""
+    if not astr_context:
+        return None
+    get_config = getattr(astr_context, "get_config", None)
+    get_by_id = getattr(astr_context, "get_provider_by_id", None)
+    if callable(get_config) and callable(get_by_id):
+        try:
+            conf = get_config(chat_id)
+            if isinstance(conf, Mapping):
+                agent_cfg = conf.get("agent")
+                provider_id = None
+                if isinstance(agent_cfg, Mapping) and agent_cfg.get("runtime") == "astrbot":
+                    model_cfg = agent_cfg.get("config")
+                    if isinstance(model_cfg, Mapping):
+                        inner_model = model_cfg.get("model")
+                        if isinstance(inner_model, Mapping):
+                            provider_id = inner_model.get("provider_id")
+                if isinstance(provider_id, str) and provider_id:
+                    provider = get_by_id(provider_id)
+                    if provider is not None:
+                        return provider
+                get_all = getattr(astr_context, "get_all_providers", None)
+                if callable(get_all):
+                    providers = get_all()
+                    if isinstance(providers, (list, tuple)) and providers:
+                        return providers[0]
+                return None
+        except Exception as exc:
+            logger.debug(f"AngelHeart[{chat_id}]: get_config 解析 Provider 失败: {exc}")
+    return None
+

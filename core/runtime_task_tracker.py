@@ -92,8 +92,18 @@ class RuntimeTaskTracker:
         try:
             return await child
         except asyncio.CancelledError:
+            if not child.done():
+                child.cancel()
+            self._stop_event(event)
             if not self._accepting:
-                self._stop_event(event)
+                return None
+            # 若仅子任务被防抖/内部抢占取消而外层 pipeline 未被取消，则平稳收口，
+            # 避免 CancelledError 逃逸到 AstrBot trace_execution 产生大量伪红错。
+            current = asyncio.current_task()
+            cancelling_fn = (
+                getattr(current, "cancelling", None) if current is not None else None
+            )
+            if callable(cancelling_fn) and cancelling_fn() == 0:
                 return None
             raise
         finally:
